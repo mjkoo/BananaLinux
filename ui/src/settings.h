@@ -293,7 +293,8 @@ namespace banana
 		// the Wi-Fi pages: the networks around, and the keyboard for a password (settings-wifi.cpp)
 		enum Page { LIST, NETWORKS, KEYBOARD, UPDATES, SETUP, GAME, ARTPICK, COLORS, BLUETOOTH, THEMES, CREDITS, PICKGAMES, FILES, BSHARE, SERVERS, SPEAKEREQ, SAVES, HOMESRV, ACHIEVEMENTS, TEXT, PIN, KIDGAMES } page = LIST;
 		// Home server > Choose games: the server's games (banana-sync games), a system at a time, ticked to sync
-		struct PickGame { std::string sys, key, title, failed; long long bytes = 0; bool on = false, there = false; };	// failed: why its download didn't come (Get games)
+		// failed: why its download didn't come, noCover: why its cover didn't, the game itself on the card (Get games)
+		struct PickGame { std::string sys, key, title, failed, noCover; long long bytes = 0; bool on = false, there = false; };
 		std::vector<PickGame> pickGames;
 		std::vector<std::string> pickSys;		// the systems' folders, by their names
 		int pickLevel = 0, pickSysSel = 0, pickSel = 0, pickTop = 0;	// level 0: the systems, 1: a system's games

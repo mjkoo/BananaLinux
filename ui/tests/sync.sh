@@ -1387,6 +1387,13 @@ if [ -x "$HERE/banana-ui" ]; then
     ug "$GET; press a; press down; press a; sleep 300; wait 1100"
     grep -qx 'gba/Pocket Hack.gba' "$GL" && bad "Get games: A again didn't take the game back: $(cat "$GL")"
     rm -f "$FX/data/homesync-get-failed.txt"
+    # (a game on the card whose cover didn't come: why under its title, and A asks for it again)
+    ug "$GET; press a; sleep 300; wait 1100; shot hs-get-cover0"
+    printf '# x\ngba/Orchard Tactics.gba\tHTTP 404\n' > "$FX/data/homesync-covers-failed.txt"
+    ug "$GET; press a; sleep 300; wait 1100; shot hs-get-cover; press a; sleep 300; wait 1100"
+    cmp -s "$OUT/ui-hs-get-cover0-top.png" "$OUT/ui-hs-get-cover-top.png" && bad "Get games: a cover that didn't come not shown"
+    grep -qx 'gba/Orchard Tactics.gba' "$GL" || bad "Get games: A on a game without its cover didn't ask for it: $(cat "$GL")"
+    rm -f "$FX/data/homesync-covers-failed.txt"; sed -i '/Orchard Tactics/d' "$GL"
     # (the Sync row while covers come: how many of how many, as for saves, not MB, as for games)
     for k in 'n0 Saves' 'n1 Downloading cover 4 of 300' 'n2 Downloading game 1 of 2'; do
         echo "running 3 300 ${k#* }|x" > "$BANANA_RUN/sync.status"; ug "${GET%%; shot*}; wait 600; shot hs-${k%% *}"

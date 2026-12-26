@@ -5906,10 +5906,18 @@ namespace banana
 			for (auto& g : games) g.there = present(romRoot + "/" + g.key) || (!sd2.empty() && present(sd2 + "/" + g.key));
 		}
 		// (what failed stays said until the next look)
-		std::map<std::string, std::string> failed;
-		for (auto& g : pickGames) if (!g.failed.empty()) failed[g.key] = g.failed;
+		std::map<std::string, std::string> failed, noCover;
+		for (auto& g : pickGames)
+		{
+			if (!g.failed.empty()) failed[g.key] = g.failed;
+			if (!g.noCover.empty()) noCover[g.key] = g.noCover;
+		}
 		pickGames = games;
-		for (auto& g : pickGames) if (failed.count(g.key)) g.failed = failed[g.key];
+		for (auto& g : pickGames)
+		{
+			if (failed.count(g.key)) g.failed = failed[g.key];
+			if (noCover.count(g.key)) g.noCover = noCover[g.key];
+		}
 		pickSys.clear();
 		for (auto& g : pickGames) if (std::find(pickSys.begin(), pickSys.end(), g.sys) == pickSys.end()) pickSys.push_back(g.sys);
 		std::sort(pickSys.begin(), pickSys.end(), [](const std::string& a, const std::string& b) { return pickSysName(a) < pickSysName(b); });
@@ -5939,8 +5947,13 @@ namespace banana
 		{
 			pickPoll = now + 1000;
 			auto q = readGetList();
-			std::map<std::string, std::string> why;
-			for (auto& l : readListFile(data + "/homesync-get-failed.txt")) { size_t t = l.find('\t'); if (t != std::string::npos) why[l.substr(0, t)] = l.substr(t + 1); }
+			auto whys = [&](const char* file)
+			{
+				std::map<std::string, std::string> m;
+				for (auto& l : readListFile(data + file)) { size_t t = l.find('\t'); if (t != std::string::npos) m[l.substr(0, t)] = l.substr(t + 1); }
+				return m;
+			};
+			std::map<std::string, std::string> why = whys("/homesync-get-failed.txt"), covers = whys("/homesync-covers-failed.txt");
 			bool changed = false;
 			for (auto& g : pickGames)
 			{
@@ -5950,6 +5963,8 @@ namespace banana
 				if (g.on != on) { g.on = on; changed = true; }
 				std::string w = on && why.count(g.key) ? why[g.key] : "";
 				if (g.failed != w) { g.failed = w; changed = true; }
+				w = covers.count(g.key) ? covers[g.key] : "";
+				if (g.noCover != w) { g.noCover = w; changed = true; }
 			}
 			if (changed) return true;
 		}
@@ -6126,7 +6141,8 @@ namespace banana
 			auto v = pickList();
 			if (pickSel >= (int)v.size()) return NONE;
 			PickGame& g = pickGames[v[pickSel]];
-			if (g.there && !g.on) { pickError.clear(); message = "On the card already."; return MOVED; }
+			// (on the card without its cover: asked for again, which brings the cover alone, the ROM being in place)
+			if (g.there && !g.on && g.noCover.empty()) { pickError.clear(); message = "On the card already."; return MOVED; }
 			const bool want = !g.on || !g.failed.empty();
 			if (!editGetList(g.key, want)) { message = "The download list can't be written: the card may be read-only."; return MOVED; }
 			g.on = want;
@@ -6213,6 +6229,7 @@ namespace banana
 				text(fit((pickSysSel < 0 ? sysName(g.sys) + " · " : std::string()) + size(g.bytes) + st, false, 20, 540), false, 20, 50, 378, p.muted);
 				// (why, as the sync said it: the next sync tries again, A takes it off the list)
 				if (pickGet && !g.failed.empty()) text(fit(g.failed + ". The next sync tries again.", false, 18, 540), false, 18, 50, 408, Color::hex(0xff8a96));
+				else if (pickGet && g.there && !g.on && !g.noCover.empty()) text(fit("No cover: " + g.noCover, false, 18, 540), false, 18, 50, 408, Color::hex(0xff8a96));
 			}
 		}
 		be->endScreen();
@@ -6299,7 +6316,7 @@ namespace banana
 				auto v = pickList();
 				const PickGame* g = pickLevel == 1 && pickSel < (int)v.size() ? &pickGames[v[pickSel]] : nullptr;
 				xa = pickRefreshing ? "Refreshing" : "Refresh";
-				aa = pickLevel == 0 ? "Open" : !g ? "" : g->on && !g->failed.empty() ? "Try again" : g->on ? "Cancel" : g->there ? "" : "Get";
+				aa = pickLevel == 0 ? "Open" : !g ? "" : g->on && !g->failed.empty() ? "Try again" : g->on ? "Cancel" : !g->there ? "Get" : g->noCover.empty() ? "" : "Get cover";
 			}
 
 			float xw = faceWidth("X", xa), aw = faceWidth("A", aa);
