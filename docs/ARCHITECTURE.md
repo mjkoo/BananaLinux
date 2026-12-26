@@ -348,7 +348,14 @@ another server (the same one paired again keeps them), and a list naming another
 
 Once on the card a game is the owner's like any copied over File sharing: nothing updates it, nothing removes it when it
 leaves the server, and its gamelist entry is written once and not kept to be taken out (a game asked for that was on the
-card already, copied by hand, is adopted with the entry its owner gave it).
+card already, copied by hand, is adopted with the entry its owner gave it). Its cover is the exception: one that failed
+as the game came, one given in RomM since and one for a game copied by hand are brought by the next sync of everything
+(Sync now, Auto sync on Wi-Fi), the last thing it does, from the list it already has. A cover is only ever added, never
+put over art on the card or beside it (`media/box`'s, or a picture the game's gamelist entry names), and one that doesn't
+come isn't an error of the sync's: the sync's log and `banana/homesync-covers-failed.txt` say why (the server refused it,
+sent something that isn't a picture, such as a proxy's login page, or keeps it in a format the menu can't draw, WebP or
+GIF). A game on the card that is asked for again brings its cover alone, the game itself left as it is whatever the
+server has of it (a newer revision, another dump).
 
 Saves follow what is on the card, however it came: every game the server has (found by platform and file name, and
 the server's by its contents: a file of that name with other bytes, another dump or revision, is said in the sync's log

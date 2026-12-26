@@ -259,6 +259,14 @@ namespace bsync
 					f.url = urlFix(cover.compare(0, 4, "http") == 0 ? cover : c.server + cover);
 					if (safeRel(f.path)) { g.files.push_back(f); image = "./media/box/" + stem + "." + (cext == "png" ? "png" : "jpg"); }
 				}
+				else if (!cover.empty())
+				{
+					// (RomM keeps an uploaded cover in its own format, WebP or GIF too, which the menu can't draw: said,
+					// for a game that would only seem to have none)
+					std::string kind;
+					for (char ch : cext) if (isalnum((unsigned char)ch) && kind.size() < 8) kind += (char)toupper((unsigned char)ch);
+					g.coverWhy = "its cover on the server is " + (kind.empty() ? "of no known kind" : "a " + kind) + ", not a PNG or JPG";
+				}
 				g.gl.push_back({ "path", "./" + entry });
 				g.gl.push_back({ "name", g.title });
 				if (!it->str("summary").empty()) g.gl.push_back({ "desc", it->str("summary") });

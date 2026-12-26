@@ -269,7 +269,8 @@ namespace bsync
 			return "url:" + url + (size >= 0 ? "#" + std::to_string(size) : "");
 		}
 	};
-	struct MGame { std::string title; std::vector<MFile> files; std::vector<std::pair<std::string, std::string>> gl; };
+	// coverWhy: the server has a cover for it that isn't among its files, and why ("" none, or it is)
+	struct MGame { std::string title; std::vector<MFile> files; std::vector<std::pair<std::string, std::string>> gl; std::string coverWhy; };
 	struct MSystem { std::string folder; std::vector<MGame> games; };
 	struct Manifest { long long generation = 0; std::vector<MSystem> systems; std::string etag; bool unchanged = false; int skipped = 0; };
 	std::string localKey(const MFile& f, const std::string& path);

@@ -272,7 +272,9 @@ grep -q '^nds	nds/Peel Quest (USA).nds	' "$GC" || bad "a sync with no kept list 
 sed -i '/^homesync\.nds/d' "$OUT/rc/banana/settings.conf"
 cp -r "$OUT/rc" "$OUT/rcf"
 printf 'gba/Asked (USA).gba\n' >> "$OUT/rcf/banana/homesync-get.txt"; printf 'gba/Asked (USA).gba\tchecksum mismatch\n' >> "$OUT/rcf/banana/homesync-get-failed.txt"
+printf 'gba/Asked (USA).gba\tHTTP 404\n' > "$OUT/rcf/banana/homesync-covers-failed.txt"
 bs rcf forget >/dev/null 2>&1
+[ -e "$OUT/rcf/banana/homesync-covers-failed.txt" ] && bad "Forget left why the server's covers didn't come"
 [ -e "$OUT/rcf/banana/homesync-server-games.tsv" ] && bad "Forget left the server's kept games"
 [ -e "$OUT/rcf/banana/homesync-get.txt" ] || [ -e "$OUT/rcf/banana/homesync-get-failed.txt" ] && bad "Forget left the games asked of the server"
 # (paired again with the same server: what was asked of it still waits; paired with another one, without a Forget
@@ -382,6 +384,130 @@ wait $_k
 grep -q 'Old Game' "$OUT/rc/banana/homesync-get.txt" && bad "skip: a game asked for during the saves stayed on the list"
 grep -q 'Banana Run (USA).srm' "$OUT/rc/banana/romsync.json" && bad "a sync bringing a skipped system's game synced its save: $(grep -i 'banana run' "$OUT/pick-skip2.log")"
 sed -i '/^homesync\.gba/d' "$OUT/rc/banana/settings.conf"; rm "$OUT/rc/saves/gba/Banana Run (USA).srm"
+# a game's cover that didn't come with it (its request failed, RomM had none yet) or that it never had (a ROM copied by
+# hand): brought by the next full sync, the ROM, its gamelist entry and any art on the card left as they are; what
+# can't come said in homesync-covers-failed.txt for Get games' page, and no error of the sync's
+LC=$OUT/romm-lib-late; mkdir -p "$LC/gba" "$LC/covers"
+for i in "Hack A [Hack]" "Hack B" "Hack C" "Hack D"; do head -c 30000 /dev/urandom > "$LC/gba/$i.gba"; done	# (101 to 104)
+for i in 101 103 104; do printf '\211PNG\r\n\032\ncover %s' $i > "$LC/covers/$i.png"; done
+PC=$(port); FAKE_ROMM_NO_HASH=gbc python3 "$HERE/tests/fake-romm.py" "$PC" "$LC" 2> "$OUT/fake-romm-late.log" & PIDS="$PIDS $!"
+waitport "$PC" /api/heartbeat || bad "the late covers' RomM stand-in didn't start"
+UC=http://127.0.0.1:$PC
+card cv; CB=$OUT/cv/roms/gba/media/box; CF=$OUT/cv/banana/homesync-covers-failed.txt
+bs cv pair "$UC" "$(curl -s -XPOST "$UC/test/paircode" | python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])')" >/dev/null 2>&1 || bad "cv: pairing failed: $(st cv)"
+# (C and D copied by hand, D with art of its owner's; A's cover refused as it is downloaded)
+mkdir -p "$CB"; cp "$LC/gba/Hack C.gba" "$LC/gba/Hack D.gba" "$OUT/cv/roms/gba/"; printf 'my art' > "$CB/hack d.JPG"
+printf '<?xml version="1.0"?>\n<gameList>\n\t<folder><path>./Hacks</path></folder>\n\t<game><path>./Hack C.gba</path><name>My C</name></game>\n</gameList>\n' > "$OUT/cv/roms/gba/gamelist.xml"
+bs cv get 'gba/Hack A [Hack].gba' 'gba/Hack B.gba' >/dev/null
+curl -s -XPOST "$UC/test/fault" -d '{"path": "GET /assets/romm/resources/roms/", "kind": "403"}' >/dev/null
+GETALL=0 bs cv sync --games-only > "$OUT/cv1.log" 2>&1
+has "cv/roms/gba/Hack A [Hack].gba"; [ -e "$CB/Hack A [Hack].png" ] && bad "covers: the refused cover came all the same"
+grep -q '^gba/Hack A \[Hack\].gba	.*403' "$CF" 2>/dev/null || bad "covers: a cover refused beside its ROM not said: $(cat "$CF" 2>&1)"
+[ -e "$CB/Hack C.png" ] && bad "covers: Get games' own run fetched another game's cover"
+# (B's given on the server since, as WebP, which the menu can't draw)
+printf 'RIFFxxxxWEBP' > "$LC/covers/102.webp"
+cp "$OUT/cv/roms/gba/gamelist.xml" "$OUT/cv-gamelist.xml"
+GETALL=0 bs cv sync > "$OUT/cv2.log" 2>&1 || bad "covers: the sync after: $(cat "$OUT/cv2.log")"
+cmp -s "$LC/covers/101.png" "$CB/Hack A [Hack].png" || bad "covers: one that failed once didn't come with the next sync: $(cat "$OUT/cv2.log")"
+cmp -s "$LC/covers/103.png" "$CB/Hack C.png" || bad "covers: a game copied by hand got none: $(cat "$OUT/cv2.log")"
+[ "$(cat "$CB/hack d.JPG")" = "my art" ] && [ ! -e "$CB/Hack D.png" ] || bad "covers: the owner's art replaced, or another put beside it: $(ls "$CB")"
+cmp -s "$OUT/cv/roms/gba/gamelist.xml" "$OUT/cv-gamelist.xml" || bad "covers: the gamelist was changed: $(cat "$OUT/cv/roms/gba/gamelist.xml")"
+cmp -s "$LC/gba/Hack C.gba" "$OUT/cv/roms/gba/Hack C.gba" || bad "covers: a ROM copied by hand was changed"
+[ "$(grep -v '^#' "$CF" 2>/dev/null | cut -f1)" = "gba/Hack B.gba" ] && grep -q WEBP "$CF" || bad "covers: a WebP cover not said, or a line left for one that came: $(cat "$CF" 2>&1)"
+# (a picture the menu can draw given instead: it comes, no other is asked for again, and nothing is left said)
+rm "$LC/covers/102.webp"; printf '\211PNG\r\n\032\nlate' > "$LC/covers/102.png"
+n=$(curl -s "$UC/test/log" | grep -o 'GET /assets/' | wc -l)
+GETALL=0 bs cv sync > "$OUT/cv3.log" 2>&1
+cmp -s "$LC/covers/102.png" "$CB/Hack B.png" || bad "covers: one given on the server after the download didn't come: $(cat "$OUT/cv3.log")"
+[ "$(curl -s "$UC/test/log" | grep -o 'GET /assets/' | wc -l)" = $((n + 1)) ] || bad "covers: one already on the card asked for again: $(cat "$OUT/cv3.log")"
+[ -e "$CF" ] && bad "covers: all in place, and one still said missing: $(cat "$CF")"
+# (four missing, the first three answered with a login page: none kept as a cover, each said, and the fourth still comes,
+# as the server isn't gone)
+rm "$CB"/*
+curl -s -XPOST "$UC/test/fault" -d '{"path": "GET /assets/romm/resources/roms/", "kind": "replace", "count": 3, "arg": "<html>log in</html>"}' >/dev/null
+GETALL=0 bs cv sync > "$OUT/cv4.log" 2>&1
+[ "$(ls "$CB")" = "Hack D.png" ] && [ "$(grep -c 'PNG or JPG$' "$CF" 2>/dev/null)" = 3 ] || bad "covers: a login page kept as a cover, not said, or the rest given up on: $(ls "$CB") $(cat "$CF" "$OUT/cv4.log" 2>&1)"
+# (asked for again from Get games: a cover alone, not the server's newer revision of the game, nor a PNG beside the JPG
+# its owner put there meanwhile)
+cp "$OUT/cv/roms/gba/Hack A [Hack].gba" "$OUT/cv-hack-a.gba"; head -c 30000 /dev/urandom > "$LC/gba/Hack A [Hack].gba"
+printf 'my art' > "$CB/Hack B.jpg"
+bs cv get 'gba/Hack A [Hack].gba' 'gba/Hack B.gba' >/dev/null
+GETALL=0 bs cv sync --games-only > "$OUT/cv5.log" 2>&1
+cmp -s "$OUT/cv-hack-a.gba" "$OUT/cv/roms/gba/Hack A [Hack].gba" && [ -f "$CB/Hack A [Hack].png" ] || bad "covers: asking for one again replaced the ROM, or didn't bring it: $(cat "$OUT/cv5.log")"
+[ -e "$CB/Hack B.png" ] && bad "covers: a PNG put beside the owner's JPG"
+case "$(st cv)" in "done 1 0 0 0 0 0|"*) ;; *) bad "covers: a game left as it is for its cover said as a conflict: $(st cv)";; esac
+grep -q 'Hack [AB]' "$OUT/cv/banana/homesync-get.txt" "$CF" && bad "covers: a game asked for again still waits, or is still said to lack one: $(cat "$OUT/cv/banana/homesync-get.txt" "$CF")"
+# (the same for a game copied by hand that isn't the server's dump, and for one patched on the card that the server has
+# no hash of to tell it by: neither ROM touched, and no conflict)
+head -c 20000 /dev/urandom > "$OUT/cv/roms/gba/Hack C.gba"; cp "$OUT/cv/roms/gba/Hack C.gba" "$OUT/cv-hack-c.gba"
+mkdir -p "$LC/gbc"; head -c 20000 /dev/urandom > "$LC/gbc/Hack Z.gbc"
+bs cv get 'gbc/Hack Z.gbc' >/dev/null; GETALL=0 bs cv sync --games-only > "$OUT/cv5z.log" 2>&1
+has "cv/roms/gbc/Hack Z.gbc"; printf 'patched' > "$OUT/cv/roms/gbc/Hack Z.gbc"
+rm -f "$CB/Hack C.png"; printf 'gba/Hack C.gba\tHTTP 404\ngbc/Hack Z.gbc\tHTTP 404\n' > "$CF"
+bs cv get 'gba/Hack C.gba' 'gbc/Hack Z.gbc' >/dev/null; GETALL=0 bs cv sync --games-only > "$OUT/cv5b.log" 2>&1
+cmp -s "$OUT/cv-hack-c.gba" "$OUT/cv/roms/gba/Hack C.gba" && [ -f "$CB/Hack C.png" ] || bad "covers: a game copied by hand asked for its cover: $(cat "$OUT/cv5b.log")"
+[ "$(cat "$OUT/cv/roms/gbc/Hack Z.gbc")" = patched ] || bad "covers: asking for one downloaded the ROM over one patched on the card: $(cat "$OUT/cv5b.log")"
+case "$(st cv)" in "done 1 0 0 0 0 0|"*) ;; *) bad "covers: a ROM of the owner's own said as a conflict: $(st cv)";; esac
+rm -r "$LC/gbc" "$OUT/cv/roms/gbc"
+# (a slow one: the handheld kept from sleeping, and art put on the card meanwhile for it and for a later game left as it
+# is. One whose gamelist has a picture of its own isn't missing any)
+rm "$CB"/*; mkdir -p "$OUT/cv/roms/gba/images"; printf 'my art' > "$OUT/cv/roms/gba/images/c.png"
+sed -i 's|<name>My C</name>|<name>My C</name><image>./images/c.png</image>|' "$OUT/cv/roms/gba/gamelist.xml"
+curl -s -XPOST "$UC/test/fault" -d '{"path": "GET /assets/romm/resources/roms/", "kind": "delay", "arg": 3}' >/dev/null
+GETALL=0 bs cv sync > "$OUT/cv6.log" 2>&1 & _k=$!
+for i in $(seq 100); do st cv | grep -q 'Downloading cover 1 of 3' && break; sleep 0.1; done
+[ -e "$OUT/cv/run/awake.pid" ] || bad "covers: the handheld can go to sleep while they come: $(st cv)"
+printf 'my art' > "$CB/Hack A [Hack].jpg"; printf 'my art' > "$CB/Hack D.png"; wait $_k
+[ -e "$CB/Hack A [Hack].png" ] || [ -e "$CF" ] && bad "covers: one put beside the art its owner gave the game as it came, or said missing: $(cat "$OUT/cv6.log")"
+[ -f "$CB/Hack B.png" ] && [ "$(cat "$CB/Hack D.png")" = "my art" ] || bad "covers: art put on the card during the sync replaced: $(cat "$OUT/cv6.log")"
+[ -e "$CB/Hack C.png" ] && bad "covers: one fetched for a game whose gamelist has its picture"
+# (one refused, the next slow: the kept list and why the first didn't come are on the card already, for a Stop there.
+# Asked for from Get games meanwhile it comes in the same run, and is no longer said to be missing)
+rm "$CB"/*; SG=$OUT/cv/banana/homesync-server-games.tsv; rm -f "$SG"
+curl -s -XPOST "$UC/test/fault" -d '{"path": "GET /assets/romm/resources/roms/", "kind": "403"}' >/dev/null
+curl -s -XPOST "$UC/test/fault" -d '{"path": "GET /assets/romm/resources/roms/", "kind": "delay", "arg": 3}' >/dev/null
+GETALL=0 bs cv sync > "$OUT/cv7.log" 2>&1 & _k=$!
+for i in $(seq 100); do st cv | grep -q 'Downloading cover 2 of 3' && break; sleep 0.1; done
+[ -e "$SG" ] && grep -q '^gba/Hack A \[Hack\].gba	HTTP 403$' "$CF" || bad "covers: the kept list, or why one didn't come, waits for the last cover: $(ls "$OUT/cv/banana") $(cat "$CF" 2>&1)"
+bs cv get 'gba/Hack A [Hack].gba' >/dev/null; wait $_k
+[ -f "$CB/Hack A [Hack].png" ] && [ -f "$CB/Hack D.png" ] && [ ! -e "$CF" ] || bad "covers: one asked for again during the sync: $(ls "$CB") $(cat "$CF" "$OUT/cv7.log" 2>&1)"
+# (the server forgotten while a cover comes: no other is fetched, and nothing about that server written again)
+rm "$CB"/*
+curl -s -XPOST "$UC/test/fault" -d '{"path": "GET /assets/romm/resources/roms/", "kind": "delay", "arg": 3}' >/dev/null
+GETALL=0 bs cv sync > "$OUT/cv8.log" 2>&1 & _k=$!
+for i in $(seq 100); do st cv | grep -q 'Downloading cover 1 of 3' && break; sleep 0.1; done
+bs cv forget >/dev/null 2>&1; wait $_k
+[ -e "$SG" ] || [ -e "$CF" ] || [ "$(ls "$CB" | wc -l)" -gt 1 ] && bad "covers: a Forget during them not heeded: $(ls "$OUT/cv/banana" "$CB") $(cat "$OUT/cv8.log")"
+# (the second card pulled out while a cover comes to it: no other is written to its folder, which is then in memory)
+card cs; bs cs pair "$UC" "$(curl -s -XPOST "$UC/test/paircode" | python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])')" >/dev/null 2>&1 || bad "cs: pairing failed: $(st cs)"
+S3=$OUT/cs-sd2/roms; mkdir -p "$S3/gba" "$OUT/cs/run/sd2"; echo "$S3" > "$OUT/cs/run/sd2/roms"; cp "$LC/gba/Hack A [Hack].gba" "$LC/gba/Hack B.gba" "$S3/gba/"
+curl -s -XPOST "$UC/test/fault" -d '{"path": "GET /assets/romm/resources/roms/", "kind": "delay", "arg": 3}' >/dev/null
+GETALL=0 bs cs sync > "$OUT/cs.log" 2>&1 & _k=$!
+for i in $(seq 100); do st cs | grep -q 'Downloading cover 1 of 2' && break; sleep 0.1; done
+rm "$OUT/cs/run/sd2/roms"; wait $_k
+grep -q 'cover 1/2' "$OUT/cs.log" && [ ! -e "$S3/gba/media/box/Hack B.png" ] || bad "covers: written for a second card that is out: $(cat "$OUT/cs.log")"
+# (the covers' server gone: given up on after three, what was said before of the one not tried still said)
+PG=$(port); FAKE_ROMM_COVER_AT=http://127.0.0.1:1 python3 "$HERE/tests/fake-romm.py" "$PG" "$LC" 2> "$OUT/fake-romm-gone.log" & PIDS="$PIDS $!"
+waitport "$PG" /api/heartbeat || bad "the RomM stand-in with its covers gone didn't start"
+card cg; bs cg pair "http://127.0.0.1:$PG" "$(curl -s -XPOST "http://127.0.0.1:$PG/test/paircode" | python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])')" >/dev/null 2>&1 || bad "cg: pairing failed: $(st cg)"
+mkdir -p "$OUT/cg/roms/gba"; cp "$LC"/gba/*.gba "$OUT/cg/roms/gba/"; CF=$OUT/cg/banana/homesync-covers-failed.txt
+printf 'gba/Hack D.gba\tHTTP 404\n' > "$CF"
+GETALL=0 bs cg sync > "$OUT/cg.log" 2>&1
+grep -q 'three in a row' "$OUT/cg.log" && [ "$(grep -c '^gba/Hack [ABC]' "$CF")" = 3 ] && grep -q '^gba/Hack D.gba	HTTP 404$' "$CF" || bad "covers: with their server gone: $(cat "$CF" "$OUT/cg.log" 2>&1)"
+# (a disc set on the card the server has another disc of since, asked for again: the disc comes, and the .m3u lists it)
+mkdir -p "$LC/psx/Set"; echo one > "$LC/psx/Set/Set (Disc 1).chd"
+bs cg get 'psx/.discs/Set/Set (Disc 1).chd' >/dev/null; GETALL=0 bs cg sync --games-only > "$OUT/cg-set1.log" 2>&1
+[ "$(wc -l < "$OUT/cg/roms/psx/Set.m3u")" = 1 ] || bad "disc set: not brought: $(cat "$OUT/cg-set1.log")"
+echo two > "$LC/psx/Set/Set (Disc 2).chd"
+bs cg get 'psx/.discs/Set/Set (Disc 1).chd' >/dev/null; GETALL=0 bs cg sync --games-only > "$OUT/cg-set2.log" 2>&1
+has "cg/roms/psx/.discs/Set/Set (Disc 2).chd"
+grep -q 'Disc 2' "$OUT/cg/roms/psx/Set.m3u" || bad "disc set: a disc brought that its .m3u doesn't list: $(cat "$OUT/cg-set2.log")"
+# (the server forgotten before the covers, as it lists its games: neither they nor why they didn't come are kept)
+curl -s -XPOST "http://127.0.0.1:$PG/test/fault" -d '{"path": "GET /api/platforms", "kind": "delay", "arg": 3}' >/dev/null
+GETALL=0 bs cg sync > "$OUT/cg-forget.log" 2>&1 & _k=$!
+sleep 1; bs cg forget >/dev/null 2>&1; wait $_k
+[ -e "$CF" ] || [ -e "$OUT/cg/banana/homesync-server-games.tsv" ] && bad "covers: a Forget before them not heeded: $(cat "$OUT/cg-forget.log")"
+grep -q 'cover' "$OUT/cg-forget.log" && bad "covers: asked for after a Forget: $(cat "$OUT/cg-forget.log")"
 # a stand-in of its own (its ids apart from the one above): a zipped hack, its base game and one title from two regions.
 # A zip comes down whole, checked by its members' CRCs, as RomM's hashes of a zip are of what is inside; each game is
 # listed (Choose games, the gamelist) by its title and its tags, the regions only where a title is shared
@@ -442,6 +568,21 @@ rm "$OUT/rd/roms/nds/Peel Quest (USA).nds"
 bs rd sync > "$OUT/sd2-sync4.log" 2>&1 || bad "sd2 sync 4: $(tail -3 "$OUT/sd2-sync4.log")"
 [ -f "$S2/nds/Peel Quest (USA).nds" ] || bad "sd2: a game deleted from this card came back to it, not to the second card"
 [ -e "$OUT/rd/roms/nds/Peel Quest (USA).nds" ] && bad "sd2: a game deleted from this card was downloaded to it again"
+# (a cover missing there: brought to that card by a sync of everything, not by one of the saves alone)
+rm "$S2/gba/media/box/Banana Run (USA).png"
+bs rd sync --saves-only > "$OUT/sd2-cover0.log" 2>&1
+[ -e "$S2/gba/media/box/Banana Run (USA).png" ] && bad "sd2: a sync of the saves alone fetched a cover"
+GETALL=0 bs rd sync > "$OUT/sd2-cover.log" 2>&1
+[ -f "$S2/gba/media/box/Banana Run (USA).png" ] && [ ! -e "$OUT/rd/roms/gba/media/box/Banana Run (USA).png" ] || bad "sd2: a missing cover didn't come to its game's card: $(cat "$OUT/sd2-cover.log")"
+# (its ROM moved to this card by hand, the cover left there: asked for again, the cover comes here, no second ROM there)
+mkdir -p "$OUT/rd/roms/gba"; mv "$S2/gba/Banana Run (USA).gba" "$OUT/rd/roms/gba/"
+bs rd get 'gba/Banana Run (USA).gba' >/dev/null; GETALL=0 bs rd sync --games-only > "$OUT/sd2-moved.log" 2>&1
+[ ! -e "$S2/gba/Banana Run (USA).gba" ] && [ -f "$OUT/rd/roms/gba/media/box/Banana Run (USA).png" ] || bad "sd2: a game moved to this card, asked for again for its cover, downloaded to the other: $(cat "$OUT/sd2-moved.log")"
+# (asked for with that card out, nothing of it tried: why its cover didn't come is still said)
+mv "$OUT/rd/roms/gba/Banana Run (USA).gba" "$S2/gba/"; rm "$OUT/rd/run/sd2/roms"
+printf 'gba/Banana Run (USA).gba\tHTTP 404\n' > "$OUT/rd/banana/homesync-covers-failed.txt"
+bs rd get 'gba/Banana Run (USA).gba' >/dev/null; GETALL=0 bs rd sync --games-only > "$OUT/sd2-out-cover.log" 2>&1
+grep -q '^gba/Banana Run (USA).gba	HTTP 404$' "$OUT/rd/banana/homesync-covers-failed.txt" || bad "sd2: why a cover didn't come lost by a run that didn't try it: $(cat "$OUT/sd2-out-cover.log")"
 # a fresh second card (in, but no roms folder): the sync makes the folder and runs the sd2 scan (a stand-in here that
 # writes the path as the sd2 script does), and the games go there
 card rf
@@ -1246,6 +1387,13 @@ if [ -x "$HERE/banana-ui" ]; then
     ug "$GET; press a; press down; press a; sleep 300; wait 1100"
     grep -qx 'gba/Pocket Hack.gba' "$GL" && bad "Get games: A again didn't take the game back: $(cat "$GL")"
     rm -f "$FX/data/homesync-get-failed.txt"
+    # (the Sync row while covers come: how many of how many, as for saves, not MB, as for games)
+    for k in 'n0 Saves' 'n1 Downloading cover 4 of 300' 'n2 Downloading game 1 of 2'; do
+        echo "running 3 300 ${k#* }|x" > "$BANANA_RUN/sync.status"; ug "${GET%%; shot*}; wait 600; shot hs-${k%% *}"
+    done
+    cmp -s "$OUT/ui-hs-n0-bot.png" "$OUT/ui-hs-n1-bot.png" || bad "the Sync row counts covers in MB"
+    cmp -s "$OUT/ui-hs-n1-bot.png" "$OUT/ui-hs-n2-bot.png" && bad "the Sync row's MB not shown for games"
+    rm -f "$BANANA_RUN/sync.status"
     # (a sync that ends without having taken a game asked for on this visit, or said why: started again, once, the
     # page left at once for the Home server page)
     : > "$SL"; rm -f "$BANANA_RUN/sync.status"
@@ -1329,7 +1477,7 @@ if [ -x "$HERE/banana-ui" ]; then
     # cover, by its title, then game 2 of 2. The first cover slowed to a few seconds so its line is seen)
     LV=$OUT/romm-lib-covers; mkdir -p "$LV/gba" "$LV/covers"
     head -c 30000 /dev/urandom > "$LV/gba/Banana Run (USA).gba"; head -c 30000 /dev/urandom > "$LV/gba/Orchard Tactics (USA).gba"
-    for i in 101 102; do head -c 4000 /dev/urandom > "$LV/covers/$i.png"; done	# (the stand-in numbers ROMs from 101)
+    for i in 101 102; do { printf '\211PNG\r\n\032\n'; head -c 4000 /dev/urandom; } > "$LV/covers/$i.png"; done	# (the stand-in numbers ROMs from 101)
     PV=$(port); python3 "$HERE/tests/fake-romm.py" "$PV" "$LV" 2> "$OUT/fake-romm-covers.log" & PIDS="$PIDS $!"
     waitport "$PV" /api/heartbeat || bad "the covers RomM stand-in didn't start"
     UV=http://127.0.0.1:$PV

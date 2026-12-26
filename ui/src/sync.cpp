@@ -73,6 +73,7 @@
 #include "sync_util.h"
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cstring>
 #include <dirent.h>
 #include <ctime>
 #include <fcntl.h>
@@ -336,6 +337,15 @@ namespace
 	// get.lock, the menu adding (with get_list's code, which banana-sync get also runs) while a sync takes games off it
 	std::string getFile() { return ROOT + "/banana/homesync-get.txt"; }
 	std::string getFailedFile() { return ROOT + "/banana/homesync-get-failed.txt"; }
+	// why a game on the card has no cover though the server has one for it (banana/homesync-covers-failed.txt, "<key> TAB
+	// <why>", for Get games' page): written by the syncs alone, one at a time under sync.lock
+	std::string coversFailedFile() { return ROOT + "/banana/homesync-covers-failed.txt"; }
+	std::map<std::string, std::string> readCoversFailed()
+	{
+		std::map<std::string, std::string> why;
+		for (auto& l : readListLines(coversFailedFile())) { size_t t = l.find('\t'); if (t != std::string::npos) why[l.substr(0, t)] = l.substr(t + 1); }
+		return why;
+	}
 	bool editGet(const std::vector<std::string>& add, const std::set<std::string>& drop) { return editGetList(ROOT + "/banana", RUN, add, drop); }
 	// why each game still on Get games' list didn't come the last time a sync tried it (banana/homesync-get-failed.txt,
 	// "<key> TAB <why>", for the page's Failed): a game that came, or was taken off the list, has no line
@@ -399,6 +409,7 @@ namespace
 		unlink(gamesCacheFile().c_str());
 		unlink(getFile().c_str());
 		unlink(getFailedFile().c_str());
+		unlink(coversFailedFile().c_str());
 	}
 	void writeGamesCache(const Conf& c, const Manifest& m)
 	{
@@ -418,6 +429,223 @@ namespace
 		return s == std::string::npos || romRel[0] == '/' ? "" : romRel.substr(0, s) + "/" + baseOf(romRel);
 	}
 
+	// what is on the cards, each folder listed once and looked up in memory: a look per game walks the whole folder on
+	// exFAT each time. Matched without case, as exFAT opens the names and the menu finds its covers
+	struct CardFiles
+	{
+		std::map<std::string, std::set<std::string>> dirs;
+		bool has(const std::string& path)
+		{
+			const std::string d = dirOf(path);
+			auto it = dirs.find(d);
+			if (it == dirs.end())
+			{
+				it = dirs.emplace(d, std::set<std::string>()).first;
+				if (DIR* dp = opendir(d.c_str())) { while (dirent* e = readdir(dp)) it->second.insert(lower(e->d_name)); closedir(dp); }
+			}
+			return it->second.count(lower(baseOf(path))) > 0;
+		}
+		// the ROMs folder of the card all of a game is on ("" when it's on neither)
+		std::string rootOf(const MGame& g, const std::string& sd2)
+		{
+			for (const std::string& root : { ROMS, sd2 })
+			{
+				bool any = false, all = !root.empty();
+				for (auto& f : g.files) if (all && !f.media) { any = true; all = has(root + "/" + f.path); }
+				if (any && all) return root;
+			}
+			return "";
+		}
+		// the games a system's gamelist has a picture for that is there (an <image> or <thumbnail> anywhere, as other
+		// frontends keep them), which the menu shows before media/box's
+		std::map<std::string, std::set<std::string>> pictured;
+		bool inGamelist(const std::string& dir, const std::string& entry)
+		{
+			auto it = pictured.find(dir);
+			if (it == pictured.end())
+			{
+				it = pictured.emplace(dir, std::set<std::string>()).first;
+				const std::string x = readFile(dir + "/gamelist.xml");
+				for (size_t at = 0, end; (at = x.find("<game", at)) != std::string::npos && (end = x.find("</game>", at)) != std::string::npos; at = end)
+				{
+					// (not <gameList>, whose first <folder> would be read as the first game)
+					if (x[at + 5] != '>' && !isspace((unsigned char)x[at + 5])) { end = at + 5; continue; }
+					const std::string b = x.substr(at, end - at);
+					auto field = [&](const std::string& tag)
+					{
+						const size_t a = b.find("<" + tag + ">"), z = b.find("</" + tag + ">");
+						return a == std::string::npos || z == std::string::npos || z < a ? std::string() : normPath(xmlUnesc(b.substr(a + tag.size() + 2, z - a - tag.size() - 2)));
+					};
+					for (const char* tag : { "thumbnail", "image" })
+					{
+						const std::string pic = field(tag);
+						if (!pic.empty() && has(pic[0] == '/' ? pic : dir + "/" + pic)) it->second.insert(field("path"));
+					}
+				}
+			}
+			return it->second.count(normPath(entry)) > 0;
+		}
+		// a cover for the game there, whoever put it there: media/box/<its file's name>, as the menu looks for one, or its
+		// gamelist's
+		bool hasCover(const std::string& root, const std::string& folder, const MGame& g)
+		{
+			std::string entry;
+			for (auto& kv : g.gl) if (kv.first == "path") entry = kv.second;
+			const std::string p = root + "/" + folder + "/media/box/" + stemOf(baseOf(entry));
+			return has(p + ".png") || has(p + ".jpg") || inGamelist(root + "/" + folder, entry);
+		}
+	};
+	// a cover on the card where one from the server would go, a PNG or a JPG (the menu shows the PNG of the two, so one put
+	// beside Scrape artworks' JPG would take its place): looked at as it is about to be fetched, minutes after the list of
+	// those missing was made when there are hundreds
+	bool coverThere(const std::string& dst)
+	{
+		const std::string p = dst.substr(0, dst.size() - extOf(dst).size());
+		return exists(p + "png") || exists(p + "jpg");
+	}
+	// a cover's download, a picture the menu can draw or why not. The login page of a proxy in front of the server comes
+	// as a 200 too, and once kept as the cover no sync would ask for the real one again
+	std::string notPicture(const std::string& part)
+	{
+		char h[8] = {};
+		std::ifstream(part, std::ios::binary).read(h, sizeof h);
+		return memcmp(h, "\211PNG\r\n\032\n", 8) == 0 || memcmp(h, "\377\330\377", 3) == 0 ? "" : "what the server sent isn't a PNG or JPG";
+	}
+	// the same, asked as the download is about to be put in place at dst: art its owner, or Scrape artworks, put there while
+	// it came isn't written over
+	std::string notCoverFor(const std::string& dst, const std::string& part) { return coverThere(dst) ? "art was put on the card meanwhile" : notPicture(part); }
+	// RomM: what the syncs of one run found of the covers
+	struct Covers
+	{
+		std::set<std::string> tried;				// the covers this run asked the server for already (roms-relative)
+		std::set<std::string> games;				// the games looked at (their keys)
+		std::map<std::string, std::string> why;		// those of them on the card with none, and why
+		std::set<std::string> left;					// those of them whose cover the run didn't get round to asking for
+		bool whole = false;							// every game was looked at
+		int downloaded = 0;
+	};
+	// what a pass of Get games' did for its games' covers: a game leaves the list once its ROM is in, its cover or not
+	void coversOfPass(const Manifest& m, const std::set<std::string>& chosen, const std::vector<std::string>& errors, Covers& cv)
+	{
+		CardFiles card;
+		const std::string sd2 = sd2Roms();
+		for (auto& s : m.systems) for (auto& g : s.games)
+		{
+			const std::string k = gameKey(g);
+			if (!chosen.count(k)) continue;
+			std::string why = g.coverWhy;
+			bool offered = false;
+			for (auto& f : g.files)
+			{
+				if (!f.media) continue;
+				offered = true;
+				for (auto& e : errors)
+					if (e.compare(0, f.path.size() + 2, f.path + ": ") == 0) { cv.tried.insert(f.path); why = e.substr(f.path.size() + 2); }
+			}
+			const std::string root = card.rootOf(g, sd2);
+			const bool in = !root.empty() && card.hasCover(root, s.folder, g);
+			// (the pass over before it came to the cover, the card full or the second one out: what was said of it still
+			// stands, or Get games would no longer offer it)
+			if (offered && !in && why.empty()) continue;
+			cv.games.insert(k);
+			// (one the covers' pass had failed at, asked for again meanwhile and come: no longer said to be missing)
+			if (in) cv.why.erase(k);
+			else if (!root.empty() && !why.empty()) cv.why[k] = why;
+		}
+	}
+	// a run that looked at every game says it afresh, but for the covers it didn't get round to (what was said of those
+	// still stands), another changes only its own games' lines
+	void noteCovers(const Covers& cv)
+	{
+		std::map<std::string, std::string> was = readCoversFailed(), now;
+		if (!cv.whole) now = was;
+		for (auto& k : cv.games) now.erase(k);
+		for (auto& k : cv.left) { auto i = was.find(k); if (i != was.end()) now.insert(*i); }
+		for (auto& kv : cv.why)
+		{
+			std::string w = kv.second;
+			for (char& ch : w) if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+			now[kv.first] = w;
+		}
+		if (now == was) return;
+		if (now.empty()) { unlink(coversFailedFile().c_str()); return; }
+		std::vector<std::string> lines;
+		for (auto& kv : now) lines.push_back(kv.first + "\t" + kv.second);
+		writeListLines(coversFailedFile(), "Home server: why a game on the card has no cover though the server has one", lines);
+	}
+	// RomM: the covers missing from the games on the card, however those came. A game is taken off Get games' list once
+	// its ROM is in and no sync looks at it again, so a cover whose one request failed, or that was given in RomM
+	// afterwards, never came, nor any for a game copied by hand. Only ever added: art on the card is its owner's, and
+	// the ROM and the gamelist aren't touched (the menu finds media/box/<name> by itself). One that doesn't come is
+	// said, not an error of the sync's: a picture the server can't give would make every sync one that didn't work.
+	// True when it stopped for a game asked for meanwhile (asked), to go on after it. stayUp: called when there are covers
+	// to fetch, which can take minutes the handheld mustn't go to sleep in. paired: the pairing is still this run's, asked
+	// after each cover, as a Forget can come in those minutes and nothing more is to be fetched or written for it then
+	bool coversPass(Backend& b, const Manifest& m, Covers& cv, const std::function<bool()>& asked, const std::function<void()>& stayUp,
+		const std::function<bool()>& paired)
+	{
+		struct Want { const MGame* g; const MFile* f; std::string root; };
+		std::vector<Want> todo;
+		CardFiles card;
+		const std::string sd2 = sd2Roms();
+		for (auto& s : m.systems) for (auto& g : s.games)
+		{
+			const MFile* f = nullptr;
+			for (auto& x : g.files) if (x.media) f = &x;
+			if (!f && g.coverWhy.empty()) continue;
+			const std::string root = card.rootOf(g, sd2);
+			if (root.empty() || card.hasCover(root, s.folder, g)) continue;
+			if (!f) cv.why[gameKey(g)] = g.coverWhy;
+			else if (!cv.tried.count(f->path)) todo.push_back({ &g, f, root });
+		}
+		cv.whole = true;
+		cv.left.clear();
+		if (todo.empty()) return false;
+		say("covers: %zu missing from games on the card", todo.size());
+		if (dryRun) { for (auto& w : todo) say("  + %s", w.f->path.c_str()); return false; }
+		stayUp();
+		for (auto& w : todo) cv.left.insert(gameKey(*w.g));
+		std::set<std::string> full;	// (the cards with no room left, or gone: the other's covers still come)
+		int n = 0, lost = 0;
+		for (auto& w : todo)
+		{
+			if (asked()) return true;
+			const std::string line = "running " + std::to_string(n) + " " + std::to_string(todo.size()) + " Downloading cover " + std::to_string(n + 1) +
+				" of " + std::to_string(todo.size()) + "|" + (w.g->title.empty() ? baseOf(w.f->path) : w.g->title);
+			n++;
+			const std::string dst = w.root + "/" + w.f->path;
+			if (full.count(w.root)) continue;
+			// (the second card pulled out in those minutes: its folder is then in memory, which the covers would fill)
+			if (w.root != ROMS && sd2Roms() != w.root) { say("covers: the second SD card is out, its covers left"); full.insert(w.root); continue; }
+			if (coverThere(dst)) { cv.left.erase(gameKey(*w.g)); continue; }
+			const long long fr = freeBytes(w.root);
+			if (fr >= 0 && fr < (64LL << 20)) { say("covers: the card is nearly full, the rest left: %s", w.root.c_str()); full.insert(w.root); continue; }
+			status(line);
+			bool answered = false;	// (it sent something, if not a picture that can be kept)
+			progress = [&](long long now, long long) { answered = answered || now > 0; status(line); };
+			std::string err;
+			const bool ok = fetchTo(w.f->url, b.authFor(w.f->url), dst, -1, "", "", err, nullptr,
+				[&](const std::string& part) { answered = true; return notCoverFor(dst, part); }, 16ll << 20);
+			const bool theirs = !ok && coverThere(dst);
+			progress = nullptr;
+			cv.tried.insert(w.f->path);
+			cv.left.erase(gameKey(*w.g));
+			if (ok) cv.downloaded++;
+			else if (!theirs) cv.why[gameKey(*w.g)] = err.empty() ? "write failed" : err;
+			if (!paired()) { say("covers: stopped, the pairing changed"); return false; }
+			// (noted as it goes, not at the end alone: Stop ends the run where it is, and Get games would go on saying a
+			// cover that came is missing)
+			noteCovers(cv);
+			if (ok) { lost = 0; say("  [cover %d/%zu] %s", n, todo.size(), w.f->path.c_str()); continue; }
+			if (theirs) { lost = 0; say("  %s: art was put on the card meanwhile, kept", w.f->path.c_str()); continue; }
+			say("  cover didn't come: %s: %s", w.f->path.c_str(), cv.why[gameKey(*w.g)].c_str());
+			// (the server gone, not a picture it refuses, nor a card that can't be written: not waited for once for each of
+			// hundreds)
+			if (err.compare(0, 11, "can't write") != 0) lost = answered || err.compare(0, 5, "HTTP ") == 0 ? 0 : lost + 1;
+			if (lost == 3) { say("covers: three in a row got no answer, the rest left for the next sync"); break; }
+		}
+		return false;
+	}
 	// chosen: null = every game; else only those games come to the card, and the others' files already on it stay (an
 	// unticked game isn't removed: un-choosing never deletes, as a skipped system's games stay)
 	// fetch (RomM's Get games): the chosen games downloaded once and left to the owner, nothing removed, and only their
@@ -434,6 +662,9 @@ namespace
 		std::set<std::string> keep;
 		std::string sd2 = sd2Roms();
 		std::set<std::string> onSd2;	// the wanted files that belong on the second SD card
+		std::set<std::string> whole;	// fetch: the wanted files of the games that are on their card already, every file of them
+		std::set<std::string> coverOnly;	// those of them that can only have been asked for again for their cover, said to be missing
+		const auto noCover = fetch ? readCoversFailed() : std::map<std::string, std::string>();
 		std::map<std::string, const MGame*> gameOf;	// each wanted file's game, for the progress line
 		for (auto& s : m.systems) for (auto& g : s.games)
 		{
@@ -446,6 +677,9 @@ namespace
 			int known = -1;		// the card a file of the game was synced to and is still on: 0 this one, 1 the second
 			for (auto& f : g.files)
 			{
+				// (a download's cover says nothing of where the game is: a ROM moved to the other card by hand, its cover
+				// left behind, would be brought a second time when its cover is asked for)
+				if (fetch && f.media) continue;
 				if (c.files.count(f.path))
 				{
 					// (a file deleted from its card since doesn't hold the game there: it comes back as a new game,
@@ -488,8 +722,12 @@ namespace
 					onSd2.insert(f.path);
 				}
 			}
+			const std::string& cardRoot = sd ? sd2 : ROMS;
+			if (fetch && !cardRoot.empty() && std::all_of(g.files.begin(), g.files.end(), [&](const MFile& f) { return f.media || exists(cardRoot + "/" + f.path); }))
+				for (auto& f : g.files) { whole.insert(f.path); if (noCover.count(gameKey(g))) coverOnly.insert(f.path); }
 		}
 		int waiting = 0;	// files on (or for) the second SD card while it's out
+		std::set<std::string> older;	// fetch: files left as they are though the server's are others
 		std::vector<const MFile*> todo;
 		for (auto& kv : want)
 		{
@@ -511,6 +749,7 @@ namespace
 				st = c.files.end();
 			}
 			bool there = exists(dst);
+			if (fetch && f.media && coverThere(dst)) continue;	// (never put over art on the card, nor beside it)
 			if (st != c.files.end() && st->second == f.key() && there && (f.size < 0 || f.media || fileSize(dst) == f.size)) continue;
 			if (there && st == c.files.end())
 			{
@@ -527,7 +766,20 @@ namespace
 					}
 					continue;
 				}
+				// (a game copied by hand, another dump than the server's, asked for its cover alone: nothing to decide)
+				if (coverOnly.count(f.path)) { say("  %s: not the server's file, the card's left as it is", f.path.c_str()); older.insert(f.path); continue; }
 				res.conflicts.push_back(f.path);	// the user's own file at that path: never overwritten
+				continue;
+			}
+			// (fetch: a game on the card is its owner's, so one asked for again, for its cover, isn't replaced by a newer
+			// revision the server has of it. No conflict either: there is nothing to decide. One with a file missing, a disc
+			// the server's set has since, is brought up to the server's whole, or its .m3u wouldn't list that disc. Nor is
+			// one changed on the card since, of another size than the server's: it was a conflict, or, where the server
+			// gave no hash to tell the change by, downloaded again over the owner's)
+			if (there && st != c.files.end() && !f.media && whole.count(f.path))
+			{
+				say("  %s: not the server's file, the card's left as it is", f.path.c_str());
+				older.insert(f.path);
 				continue;
 			}
 			if (there && st != c.files.end() && !f.media && !unchangedOnCard(st->second, dst))
@@ -625,10 +877,12 @@ namespace
 						}
 						return std::string();
 					};
+				if (f->media && fetch) members = [&dst](const std::string& part) { return notCoverFor(dst, part); };
 				ok = fetchTo(f->url, b.authFor(f->url), dst, f->media ? -1 : f->size, algo, f->packed ? "" : !f->sha1.empty() ? f->sha1 : f->md5, err, nullptr, members, f->media ? 16ll << 20 : -1);
 			}
 			progress = nullptr;
 			doneBytes += std::max(0LL, f->size);
+			if (!ok && fetch && f->media && coverThere(dst)) { say("  %s: art was put on the card meanwhile, kept", f->path.c_str()); continue; }
 			if (!ok) { res.errors.push_back(f->path + ": " + (err.empty() ? "write failed" : err)); continue; }
 			c.files[f->path] = f->key();
 			if (sd)
@@ -751,6 +1005,7 @@ namespace
 		{
 			// (each game asked for taken off the list once its files are all in place, or one of them is the owner's own)
 			std::set<std::string> done, mine(res.conflicts.begin(), res.conflicts.end());
+			mine.insert(older.begin(), older.end());
 			for (auto& s : m.systems)
 				for (auto& g : s.games)
 				{
@@ -1392,6 +1647,7 @@ namespace
 			}
 		}
 		std::vector<std::string> errors, conflicts;
+		Covers covers;
 		int downloaded = 0, removed = 0, up = 0, down = 0, sconf = 0;
 		std::string note;
 		bool stopped = false;	// (the games' part could no longer record what it did: the run does nothing more)
@@ -1432,6 +1688,7 @@ namespace
 				downloaded += r.downloaded; removed += r.removed; conflicts.insert(conflicts.end(), r.conflicts.begin(), r.conflicts.end());
 				for (auto& e : r.errors) errors.push_back(e);
 				stopped = stopped || r.stopped;
+				if (romm && !dryRun) coversOfPass(m, chosen, r.errors, covers);
 			}
 			noteFailed();
 			return true;
@@ -1503,15 +1760,44 @@ namespace
 		// (the saves' part written and save.lock let go first: the games asked for meanwhile can take minutes, and the
 		// sync after a game, or before one, must not wait on them)
 		if (holdSaves) { saveConf(c); holdSaves = false; unlockSaves(); }
-		for (int pass = 0; pass < 8 && more(); pass++) if (!romsPass()) return 1;
-		// (RomM: the server's games, listed for the saves or for Get games' downloads, kept for Get games' page; not
-		// from one game's sync, which lists that game's system alone)
-		if (romm && onlyRom.empty() && !dryRun && !stopped && b->haveList())
+		// (the pairing forgotten or made again meanwhile, say during the saves: nothing more is written or fetched for it)
+		auto paired = [&]()
 		{
-			Manifest m;
-			std::string err;
-			if (b->manifest(m, {}, err)) writeGamesCache(c, m);
+			Conf d = loadConf();
+			if (d.server != c.server || d.backend != c.backend || d.token != c.token) stopped = true;
+			return !stopped;
+		};
+		// (RomM: the server's games, listed for the saves or for Get games' downloads: made of that list once, at the first
+		// need, asking the server for no list again. None from one game's sync, which lists that game's system alone)
+		std::unique_ptr<Manifest> all;
+		auto listedGames = [&]() -> const Manifest*
+		{
+			if (!romm || !onlyRom.empty() || stopped || !b->haveList() || !paired()) return nullptr;
+			if (!all)
+			{
+				std::unique_ptr<Manifest> m(new Manifest);
+				std::string err;
+				if (!b->manifest(*m, {}, err)) return nullptr;
+				all = std::move(m);
+			}
+			return all.get();
+		};
+		// (then, in a sync of everything, the covers missing from the games on the card: last, and giving way to a game
+		// asked for meanwhile, as a library copied by hand can lack hundreds)
+		// (the passes counted are the games': the covers gone back to after each don't use them up)
+		int passes = 0;
+		auto asked = [&]() { if (passes < 8) for (auto& k : readListLines(getFile())) if (!tried.count(k)) return true; return false; };
+		bool coversLeft = !savesOnly && !gamesOnly, kept = false;
+		while (true)
+		{
+			if (passes < 8 && more()) { passes++; if (!romsPass()) return 1; continue; }
+			const Manifest* m = listedGames();
+			// (the list kept for Get games' page, before the covers: they can take minutes, and Stop ends the run in them)
+			if (m && !dryRun && !kept) { writeGamesCache(c, *m); kept = true; }
+			if (!m || !coversLeft || !(coversLeft = coversPass(*b, *m, covers, asked, [&] { awake.take(); }, paired))) break;
 		}
+		downloaded += covers.downloaded;
+		if (romm && !dryRun && !stopped) noteCovers(covers);
 		for (auto& e : errors) say("  error: %s", e.c_str());
 		if (!note.empty()) say("%s", note.c_str());
 		char sum[256];

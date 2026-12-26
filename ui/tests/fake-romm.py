@@ -6,10 +6,11 @@ writes, and slots with their versions, their conflict guard and their pruning), 
 sync negotiation with its sessions. Python standard library only; the tests' own hooks are under /test/.
 
     fake-romm.py <port> <library dir>      the library: <platform fs_slug>/<rom file or folder>, covers as
-                                           <library>/covers/<rom id>.png once /test/cover is called
+                                           <library>/covers/<rom id>.png (or .webp) once /test/cover is called
 Environment: FAKE_ROMM_TZ (the server's own time zone, which slot versions are named in; Europe/Stockholm),
 FAKE_ROMM_MAX_SAVES_PER_SLOT (versions kept per lineage; 50, 0 = no cap), FAKE_ROMM_BIND, FAKE_ROMM_TLS (<cert>:<key>,
-PEM files: served over HTTPS), FAKE_ROMM_VERSION (what the heartbeat says, 5.4.1: the stand-in is 5.4.1 whatever it says).
+PEM files: served over HTTPS), FAKE_ROMM_NO_HASH (a platform's fs_slug whose ROMs are listed with no hashes),
+FAKE_ROMM_VERSION (what the heartbeat says, 5.4.1: the stand-in is 5.4.1 whatever it says).
 
 A request is checked in RomM's order: its fields first (422), then the token's scopes (403), then what it names
 (404), then the rest. A request the stand-in can't handle is answered 500, never left without an answer.
@@ -207,6 +208,15 @@ def platforms():
     return out
 
 
+# a ROM's cover: a .png, or the .webp RomM keeps an uploaded WebP as; "" with none
+def cover_file(rid):
+    for ext in ("png", "webp"):
+        f = os.path.join(LIB, "covers", f"{rid}.{ext}")
+        if os.path.exists(f):
+            return f
+    return ""
+
+
 def roms():
     out = []
     for p in platforms():
@@ -227,8 +237,12 @@ def roms():
                               "full_path": fp, **h, "archive_members": members, "category": None})
                 for part in members_data(fp) if members else [data]:
                     whole[0].update(part); whole[1].update(part); whole[2] = zlib.crc32(part, whole[2])
+            hashed = p["fs_slug"] != os.environ.get("FAKE_ROMM_NO_HASH")
+            if not hashed:
+                for f in files:
+                    f.update(md5_hash="", sha1_hash="", crc_hash="")
             stem = name if multi else os.path.splitext(name)[0]
-            cover = os.path.join(LIB, "covers", f"{rid}.png")
+            cover = cover_file(rid)
             out.append({
                 "id": rid, "platform_id": p["id"], "platform_slug": p["slug"], "platform_fs_slug": p["fs_slug"],
                 "fs_name": name, "fs_name_no_tags": parse_tags(stem)["name"], "fs_name_no_ext": stem, **parse_tags(stem),
@@ -238,9 +252,10 @@ def roms():
                                                          "first_release_date": 1262304000000},
                 # (?ts= is RomM's updated_at as Python prints a datetime: a space and a "+" in it)
                 # (FAKE_ROMM_COVER_AT, the tests' own: the cover named as a whole URL on another server)
-                "path_cover_large": os.environ.get("FAKE_ROMM_COVER_AT", "") + f"/assets/romm/resources/roms/{p['id']}/{rid}/cover/big.png?ts=2026-10-31 15:44:32.123456+00:00" if os.path.exists(cover) else "",
+                "path_cover_large": os.environ.get("FAKE_ROMM_COVER_AT", "") + f"/assets/romm/resources/roms/{p['id']}/{rid}/cover/big{os.path.splitext(cover)[1]}?ts=2026-10-31 15:44:32.123456+00:00" if cover else "",
                 "has_multiple_files": multi, "has_simple_single_file": not multi, "missing_from_fs": False,
-                "md5_hash": whole[0].hexdigest(), "sha1_hash": whole[1].hexdigest(), "crc_hash": format(whole[2], "08x"),
+                "md5_hash": whole[0].hexdigest() if hashed else "", "sha1_hash": whole[1].hexdigest() if hashed else "",
+                "crc_hash": format(whole[2], "08x") if hashed else "",
                 "files": files, "full_path": full})
     return out
 
@@ -754,9 +769,8 @@ class H(http.server.BaseHTTPRequestHandler):
                     return self.send(200, data, "application/octet-stream")
             return self.detail(404, f"Rom with id {rid} not found")
         if p.startswith("/assets/romm/resources/roms/"):
-            rid = parts[6]
-            f = os.path.join(LIB, "covers", f"{rid}.png")
-            return self.send(200, open(f, "rb").read(), "image/png") if os.path.exists(f) else self.send(404, b"", "text/plain")
+            f = cover_file(parts[6])
+            return self.send(200, open(f, "rb").read(), "image/" + os.path.splitext(f)[1][1:]) if f else self.send(404, b"", "text/plain")
         if p == "/api/devices" or p.startswith("/api/devices/"):
             return self.devices(method, p, parts, user, raw)
         if p.startswith("/api/sync/"):

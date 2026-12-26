@@ -9107,9 +9107,10 @@ namespace banana
 		{
 			// (while games come down the two numbers are MB, the bar moving with the bytes; for saves they count saves)
 			int a = 0, b = 0;
-			std::string what;
-			in >> a >> b >> what;
-			return !b ? "Syncing" : std::to_string(a) + " / " + std::to_string(b) + (what == "Downloading" ? " MB" : "");
+			// (the covers missing from the card's games are counted, "Downloading cover 3 of 300")
+			std::string what, of;
+			in >> a >> b >> what >> of;
+			return !b ? "Syncing" : std::to_string(a) + " / " + std::to_string(b) + (what == "Downloading" && of != "cover" ? " MB" : "");
 		}
 		if (state == "done") { int g, rm, up, dn, cf, er = 0; in >> g >> rm >> up >> dn >> cf >> er; return er ? "Didn't all work" : cf ? "Done, conflicts" : "Done"; }
 		if (state == "error") return syncLine.compare(0, 16, "error noconnect ") == 0 ? "No connection" : syncLine.find("unpaired") != std::string::npos ? "Pair again" : "Didn't work";
